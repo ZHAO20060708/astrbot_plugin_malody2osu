@@ -1,21 +1,21 @@
 """Malody (.mc) -> osu!mania (.osu / .osz) conversion core.
 
 Ported from the standalone malody2osu CLI (``convert.py``, original by Jakads,
-modified by Eric Zhao). The conversion math — timing points, scroll-velocity
-effects and hit objects — is preserved verbatim from the CLI. Only the
-interactive shell around it (getch prompts, console title, update check,
-crash-log writing) is dropped so the logic can run inside AstrBot.
+modified by Eric Zhao). Timing, asset packing and input validation are adapted
+for uploaded charts and archives inside AstrBot.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import shutil
 import stat
 import zipfile
+from bisect import bisect_right
 from dataclasses import dataclass, field
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Optional
 
 # File names disallowed on Windows/Linux; mirrors the CLI's sanitize_filename.
@@ -48,6 +48,7 @@ class ChartResult:
     artist: str
     background: Optional[str] = None  # absolute path to the background asset
     sound: Optional[str] = None       # absolute path to the audio asset
+    assets: dict[str, str] = field(default_factory=dict)  # package name -> source
 
 
 @dataclass
@@ -62,7 +63,7 @@ class OszResult:
     missing_assets: list[str] = field(default_factory=list)
 
 
-# --- conversion helpers (verbatim from the CLI) -----------------------------
+# --- conversion helpers ---------------------------------------------------
 
 def _ms(beats, bpm, offset):
     return 1000 * (60 / bpm) * beats + offset
@@ -76,14 +77,29 @@ def _col(column, keys):
     return int(512 * (2 * column + 1) / (2 * keys))
 
 
-def convert_mc_file(mc_path: str) -> ChartResult:
+def _asset_reference(name: str, mc_path: str, root: Path) -> tuple[str, str | None]:
+    """Resolve chart resources only within the uploaded chart/package."""
+    if not name:
+        return "", None
+    normalized = name.replace("\\", "/")
+    if Path(normalized).is_absolute() or PureWindowsPath(name).drive:
+        raise NotAValidMcError(f"{os.path.basename(mc_path)}: 资源必须使用包内相对路径")
+    path = (Path(mc_path).parent / normalized).resolve()
+    try:
+        relative = path.relative_to(root)
+    except ValueError as exc:
+        raise NotAValidMcError(f"{os.path.basename(mc_path)}: 资源路径超出上传文件范围") from exc
+    return relative.as_posix(), str(path)
+
+
+def convert_mc_file(mc_path: str, asset_root: str | None = None) -> ChartResult:
     """Convert a single .mc file into a sibling .osu file.
 
     Raises :class:`NotAValidMcError` or :class:`NotKeyModeError` for charts that
     should be skipped (matching the CLI's FileWarning / KeyWarning behaviour).
     """
     try:
-        with open(mc_path, encoding='utf-8') as mc:
+        with open(mc_path, encoding='utf-8-sig') as mc:
             mc_file = json.loads(mc.read())
         mc_file['meta']['mode']
     except Exception as exc:  # noqa: BLE001 - any parse failure means "skip it"
@@ -92,13 +108,30 @@ def convert_mc_file(mc_path: str) -> ChartResult:
     if mc_file['meta']['mode'] != 0:
         raise NotKeyModeError(os.path.basename(mc_path))
 
-    line = mc_file['time']
-    meta = mc_file['meta']
-    note = mc_file['note']
-    sv = mc_file['effect'] if ('effect' in mc_file and len(mc_file['effect']) > 0) else None
-    sv_map = sv is not None
-
-    keys = meta["mode_ext"]["column"]
+    try:
+        line = sorted(mc_file['time'], key=lambda entry: _beat(entry['beat']))
+        meta = mc_file['meta']
+        note = mc_file['note']
+        sv = mc_file.get('effect') or []
+        keys = meta['mode_ext']['column']
+        if not isinstance(keys, int) or keys < 1 or not line:
+            raise ValueError('无效键数或缺少 BPM')
+        for entry in line:
+            if not math.isfinite(entry['bpm']) or entry['bpm'] <= 0:
+                raise ValueError('BPM 必须为正数')
+        for n in note:
+            _beat(n['beat'])
+            if n.get('type', 0) == 0:
+                if not isinstance(n['column'], int) or not 0 <= n['column'] < keys:
+                    raise ValueError('音符列超出键数范围')
+                if n.get('endbeat') is not None and _beat(n['endbeat']) < _beat(n['beat']):
+                    raise ValueError('长条结束时间早于开始时间')
+        title = meta['song']['title']
+        artist = meta['song']['artist']
+        creator = meta['creator']
+        version = meta['version']
+    except (KeyError, TypeError, ValueError, IndexError, ZeroDivisionError) as exc:
+        raise NotAValidMcError(os.path.basename(mc_path)) from exc
 
     soundnote = {}
     for x in note:
@@ -117,19 +150,31 @@ def convert_mc_file(mc_path: str) -> ChartResult:
             j += 1
             lastbeat = x['beat']
 
-    title = meta["song"]["title"]
-    artist = meta["song"]["artist"]
     preview = meta.get('preview', -1)
     titleorg = meta['song'].get('titleorg', title)
     artistorg = meta['song'].get('artistorg', artist)
 
-    background = meta["background"]
-    sound = soundnote.get("sound", "")
-    creator = meta["creator"]
-    version = meta["version"]
+    root = Path(asset_root or os.path.dirname(os.path.abspath(mc_path))).resolve()
+    assets: dict[str, str] = {}
 
-    bg_path = os.path.join(os.path.dirname(mc_path), background) if background else None
-    sound_path = os.path.join(os.path.dirname(mc_path), sound) if sound else None
+    def asset(name):
+        package_name, path = _asset_reference(name, mc_path, root)
+        if path:
+            assets[package_name] = path
+        return package_name, path
+
+    background, bg_path = asset(meta.get('background', ''))
+    sound, sound_path = asset(soundnote.get('sound', ''))
+    for n in note:
+        if n.get('type', 0) == 0 and n.get('sound'):
+            n['sound'], _ = asset(n['sound'])
+
+    beats = [_beat(entry['beat']) for entry in line]
+
+    def timestamp(beat):
+        value = _beat(beat)
+        index = max(0, bisect_right(beats, value) - 1)
+        return _ms(value - beats[index], bpm[index], bpmoffset[index]), index
 
     osu_path = f'{os.path.splitext(mc_path)[0]}.osu'
     with open(osu_path, mode='w', encoding='utf-8') as osu:
@@ -180,70 +225,45 @@ def convert_mc_file(mc_path: str) -> ChartResult:
                      '[TimingPoints]\n']
         osu.write('\n'.join(osuformat))
 
-        bpmcount = len(bpm)
-        for x in range(bpmcount):
-            osu.write(f'{bpmoffset[x]},{60000 / bpm[x]},{int(line[x].get("sign", 4))},1,0,0,1,0\n')
-
-        if sv_map:
-            for n in sv:
-                j = 0
-                for b in line:
-                    if _beat(b['beat']) > _beat(n['beat']):
-                        j += 1
-                    else:
-                        continue
-
-                j = bpmcount - j - 1
-
-                if int(_ms(_beat(n["beat"]), bpm[j], bpmoffset[j])) >= bpmoffset[0]:
-                    osu.write(
-                        f'{_ms(_beat(n["beat"]) - _beat(line[j]["beat"]), bpm[j], bpmoffset[j])},'
-                        f'-{100 / abs(n["scroll"]) if n["scroll"] != 0 else "1E+308"},'
-                        f'{int(line[j].get("sign", 4))},1,0,0,0,0\n'
-                    )
+        timing_points = []
+        for x in range(len(bpm)):
+            timing_points.append((bpmoffset[x], 0,
+                f'{bpmoffset[x]},{60000 / bpm[x]},{int(line[x].get("sign", 4))},1,0,0,1,0\n'))
+        for n in sv:
+            if 'scroll' not in n:
+                continue
+            time, j = timestamp(n['beat'])
+            if time >= bpmoffset[0]:
+                timing_points.append((time, 1,
+                    f'{time},-{100 / abs(n["scroll"]) if n["scroll"] != 0 else "1E+308"},'
+                    f'{int(line[j].get("sign", 4))},1,0,0,0,0\n'))
+        for _, _, text in sorted(timing_points, key=lambda point: point[:2]):
+            osu.write(text)
 
         osu.write('\n\n[HitObjects]')
 
-        for n in note:
+        for n in sorted(note, key=lambda entry: _beat(entry['beat'])):
             if not n.get('type', 0) == 0:
                 continue
 
-            j = 0
-            k = 0
-
-            for b in line:
-                if _beat(b['beat']) > _beat(n['beat']):
-                    j += 1
-                else:
-                    continue
-
-            if n.get('endbeat') is not None:
-                for b in line:
-                    if _beat(b['beat']) > _beat(n['endbeat']):
-                        k += 1
-                    else:
-                        continue
-
-            j = bpmcount - j - 1
-            k = bpmcount - k - 1
-
-            if int(_ms(_beat(n["beat"]), bpm[j], bpmoffset[j])) >= 0:
+            time, _ = timestamp(n['beat'])
+            if time >= 0:
                 osu.write(
                     f'\n{_col(n["column"], keys)},192,'
-                    f'{int(_ms(_beat(n["beat"]) - _beat(line[j]["beat"]), bpm[j], bpmoffset[j]))}'
+                    f'{int(time)}'
                 )
 
                 if n.get('endbeat') is None:  # Regular Note
                     osu.write(',1,0,0:0:0:')
                 else:  # Long Note
                     osu.write(
-                        f',128,0,{int(_ms(_beat(n["endbeat"]) - _beat(line[k]["beat"]), bpm[k], bpmoffset[k]))}:0:0:0:'
+                        f',128,0,{int(timestamp(n["endbeat"])[0])}:0:0:0:'
                     )
 
                 if n.get('sound') is None:
                     osu.write('0:')
                 else:  # Hitsound Note
-                    osu.write('{0}:{1}'.format(n['vol'], n['sound'].replace('"', '')))
+                    osu.write('{0}:{1}'.format(n.get('vol', 100), n['sound']))
 
     return ChartResult(
         mc_path=mc_path,
@@ -252,6 +272,7 @@ def convert_mc_file(mc_path: str) -> ChartResult:
         artist=artist,
         background=bg_path,
         sound=sound_path,
+        assets=assets,
     )
 
 
@@ -263,19 +284,24 @@ def _build_osz(osz_path: str, charts: list[ChartResult]) -> tuple[list[str], lis
     compressed: list[str] = []
     missing: list[str] = []
 
-    backgrounds = {c.background for c in charts if c.background}
-    sounds = {c.sound for c in charts if c.sound}
+    assets = {name: path for chart in charts for name, path in chart.assets.items()}
+    used_names = set(assets)
 
     with zipfile.ZipFile(osz_path, 'w', zipfile.ZIP_DEFLATED) as osz:
         for chart in charts:
             arcname = f'{os.path.basename(chart.mc_path)}.osu'
+            suffix = 1
+            while arcname in used_names:
+                arcname = f'{os.path.basename(chart.mc_path)} ({suffix}).osu'
+                suffix += 1
+            used_names.add(arcname)
             osz.write(chart.osu_path, arcname)
             compressed.append(arcname)
-        for asset in backgrounds | sounds:
-            if os.path.isfile(asset):
-                osz.write(asset, os.path.basename(asset))
+        for name, path in sorted(assets.items()):
+            if os.path.isfile(path):
+                osz.write(path, name)
             else:
-                missing.append(os.path.basename(asset))
+                missing.append(name)
 
     return compressed, missing
 
@@ -406,7 +432,7 @@ def _convert_archive(
     skipped: list[str] = []
     for mc_path in _iter_mc_files(extract_dir):
         try:
-            charts.append(convert_mc_file(mc_path))
+            charts.append(convert_mc_file(mc_path, extract_dir))
         except NotAValidMcError as e:
             skipped.append(f'{e}: 不是有效的 .mc 文件')
         except NotKeyModeError as e:

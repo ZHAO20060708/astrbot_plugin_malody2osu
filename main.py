@@ -65,18 +65,22 @@ class Malody2Osu(Star):
             if self.max_file_size_mb > 0
             else 0
         )
+        unsupported_file = False
         for comp in self._iter_components(event):
             if not isinstance(comp, File):
                 continue
             name = os.path.basename((comp.name or "file").replace("\\", "/"))
             if not name.lower().endswith(_INPUT_EXTS):
-                raise ValueError(f"请回复 {'/'.join(_INPUT_EXTS)} 格式的文件。")
+                unsupported_file = True
+                continue
             local = await comp.get_file()
             if not local or not os.path.exists(local):
                 return None
             if max_bytes and os.path.getsize(local) > max_bytes:
                 raise ValueError(f"文件过大，超过 {self.max_file_size_mb} MB 限制。")
             return local, name
+        if unsupported_file:
+            raise ValueError(f"请回复 {'/'.join(_INPUT_EXTS)} 格式的文件。")
         return None
 
     @staticmethod
@@ -105,6 +109,10 @@ class Malody2Osu(Star):
             found = await self._get_attached_file(event)
         except ValueError as e:
             yield event.plain_result(str(e))
+            return
+        except Exception:
+            logger.exception("malody2osu 获取附件失败")
+            yield event.plain_result("获取文件失败，请重新上传文件后再试。")
             return
 
         if found is None:
