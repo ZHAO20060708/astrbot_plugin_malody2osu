@@ -8,6 +8,7 @@ osu!mania 的 .osz 谱面包并回传。核心转换逻辑移植自独立脚本 
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import shutil
 import time
@@ -24,6 +25,17 @@ from .converter import OszResult, convert_to_osz
 
 # 支持的输入文件扩展名
 _INPUT_EXTS = (".mc", ".mcz", ".zip")
+
+
+class OneBotArchive(File):
+    """NapCat can be in a separate container; send bytes instead of a local path."""
+
+    async def to_dict(self):
+        path = Path(await self.get_file())
+        encoded = await asyncio.to_thread(
+            lambda: base64.b64encode(path.read_bytes()).decode("ascii")
+        )
+        return {"type": "file", "data": {"name": self.name, "file": "base64://" + encoded}}
 
 
 class Malody2Osu(Star):
@@ -73,10 +85,15 @@ class Malody2Osu(Star):
             if not name.lower().endswith(_INPUT_EXTS):
                 unsupported_file = True
                 continue
-            local = await comp.get_file()
-            if not local or not os.path.exists(local):
-                return None
-            if max_bytes and os.path.getsize(local) > max_bytes:
+            try:
+                local = await comp.get_file()
+                if not local or not Path(local).is_file():
+                    raise FileNotFoundError
+                size = Path(local).stat().st_size
+            except Exception as exc:
+                logger.warning("malody2osu 获取附件失败: %s", type(exc).__name__)
+                raise ValueError("获取文件失败，请重新上传文件后再试。") from exc
+            if max_bytes and size > max_bytes:
                 raise ValueError(f"文件过大，超过 {self.max_file_size_mb} MB 限制。")
             return local, name
         if unsupported_file:
@@ -110,8 +127,8 @@ class Malody2Osu(Star):
         except ValueError as e:
             yield event.plain_result(str(e))
             return
-        except Exception:
-            logger.exception("malody2osu 获取附件失败")
+        except Exception as exc:
+            logger.warning("malody2osu 获取附件失败: %s", type(exc).__name__)
             yield event.plain_result("获取文件失败，请重新上传文件后再试。")
             return
 
@@ -141,12 +158,22 @@ class Malody2Osu(Star):
                 yield event.plain_result(f"转换失败：{e}")
                 return
             except Exception as e:  # noqa: BLE001
-                logger.exception("malody2osu 转换出错")
-                yield event.plain_result(f"转换出错：{e}")
+                logger.warning("malody2osu conversion failed: %s", type(e).__name__)
+                yield event.plain_result("转换失败，请检查文件是否完整并使用 Key 模式。")
                 return
 
-            yield event.plain_result(self._format_report(result))
             osz_name = os.path.basename(result.osz_path)
+            if event.get_platform_name() == "aiocqhttp":
+                archive = OneBotArchive(name=osz_name, file=result.osz_path)
+                try:
+                    await asyncio.wait_for(event.send(event.chain_result([archive])), timeout=90)
+                except Exception as exc:
+                    logger.warning("malody2osu upload failed: %s", type(exc).__name__)
+                    yield event.plain_result("谱面已转换，但 QQ 文件发送失败，请稍后重新转换。")
+                    return
+                yield event.plain_result(self._format_report(result) + "\n谱面包已发送。")
+                return
+            yield event.plain_result(self._format_report(result))
             yield event.chain_result([File(name=osz_name, file=result.osz_path)])
         finally:
             # 延迟清理，给文件发送留出读取时间。

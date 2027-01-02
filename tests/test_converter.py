@@ -59,8 +59,23 @@ class ConversionTests(unittest.TestCase):
         data = chart()
         data['note'][0]['offset'] = 3000
         data['note'][1] = {'beat': [4, 0, 1], 'column': 0}
-        text = Path(self.convert(data).osu_path).read_text()
-        self.assertEqual(text.split('[HitObjects]')[1].strip(), '')
+        data['note'].append({'beat': [9, 0, 1], 'column': 1})
+        rows = Path(self.convert(data).osu_path).read_text().split('[HitObjects]')[1].strip().splitlines()
+        self.assertEqual(len(rows), 1)
+        self.assertTrue(rows[0].startswith('192,192,250,'))
+
+    def test_empty_or_fully_clipped_difficulties_are_excluded(self):
+        for kind in ('empty', 'audio', 'clipped'):
+            data = chart()
+            if kind == 'clipped':
+                data['note'][0]['offset'] = 3000
+            else:
+                data['note'] = data['note'][:int(kind == 'audio')]
+            with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, '可玩音符'):
+                converter.convert_to_osz(str(self.write_chart(data)), 'test.mc', str(self.root / kind))
+        result = self.archive({'good.mc': chart(), 'clipped.mc': data})
+        self.assertEqual(result.converted, ['good.mc.osu'])
+        self.assertIn('可玩音符', result.skipped[0])
 
     def test_pack_nested_audio_background_and_custom_hitsound(self):
         data = chart()

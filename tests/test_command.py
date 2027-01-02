@@ -1,4 +1,6 @@
 import asyncio
+import base64
+import io
 import importlib.util
 import json
 import logging
@@ -7,6 +9,8 @@ import sys
 import tempfile
 from types import ModuleType, SimpleNamespace
 import unittest
+import zipfile
+from unittest.mock import AsyncMock
 
 
 class File:
@@ -62,13 +66,38 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
 
     def event(self, components):
         return SimpleNamespace(message_obj=SimpleNamespace(message=components),
+                               get_platform_name=lambda: 'other',
                                plain_result=lambda text: text, chain_result=lambda chain: chain)
 
-    async def test_failed_attachment_download_gets_user_reply(self):
-        event = self.event([File(name='chart.mc', error=OSError('synthetic network failure'))])
+    async def test_onebot_upload_is_self_contained_and_acknowledged(self):
+        event = self.event([Reply([File(name='chart.mc', file=str(self.source))])])
+        event.get_platform_name = lambda: 'aiocqhttp'
+        event.send = AsyncMock()
         replies = [reply async for reply in self.plugin.malody2osu_cmd(event)]
-        self.assertEqual(len(replies), 1)
-        self.assertIn('获取文件失败', replies[0])
+        event.send.assert_awaited_once()
+        part = event.send.await_args.args[0][0]
+        data = (await part.to_dict())['data']
+        self.assertTrue(data['name'].endswith('.osz'))
+        self.assertTrue(data['file'].startswith('base64://'))
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(data['file'][9:], validate=True))) as archive:
+            self.assertIsNone(archive.testzip())
+            self.assertIn(b'[HitObjects]', archive.read(archive.namelist()[0]))
+        self.assertIn('已发送', replies[-1])
+        event.send.side_effect = OSError('private upload detail')
+        replies = [reply async for reply in self.plugin.malody2osu_cmd(event)]
+        self.assertIn('发送失败', replies[-1])
+        self.assertNotIn('private', str(replies))
+        self.assertNotIn('已发送', str(replies))
+        await self.plugin.terminate()
+
+    async def test_failed_attachment_download_gets_user_reply(self):
+        for error in (OSError('synthetic network failure'), ValueError('private URL'), None):
+            event = self.event([File(name='chart.mc', error=error)])
+            replies = [reply async for reply in self.plugin.malody2osu_cmd(event)]
+            self.assertEqual(len(replies), 1)
+            self.assertIn('获取文件失败', replies[0])
+            self.assertIn('重新上传', replies[0])
+            self.assertNotIn('private', replies[0])
 
     async def test_non_chart_attachment_does_not_hide_valid_chart(self):
         event = self.event([File(name='readme.txt'), File(name='chart.mc', file=str(self.source))])

@@ -38,6 +38,10 @@ class NotKeyModeError(Exception):
     """The chart is valid but is not a Key (mode 0) difficulty."""
 
 
+class EmptyChartError(ValueError):
+    """No playable notes remain after applying the audio offset."""
+
+
 @dataclass
 class ChartResult:
     """Outcome of converting one .mc file."""
@@ -176,6 +180,13 @@ def convert_mc_file(mc_path: str, asset_root: str | None = None) -> ChartResult:
         index = max(0, bisect_right(beats, value) - 1)
         return _ms(value - beats[index], bpm[index], bpmoffset[index]), index
 
+    playable = [
+        n for n in note
+        if n.get('type', 0) == 0 and timestamp(n['beat'])[0] >= 0
+    ]
+    if not playable:
+        raise EmptyChartError(f"{os.path.basename(mc_path)}: 没有可玩音符，请检查音符和音频偏移。")
+
     osu_path = f'{os.path.splitext(mc_path)[0]}.osu'
     with open(osu_path, mode='w', encoding='utf-8') as osu:
         osuformat = ['osu file format v14',
@@ -242,28 +253,24 @@ def convert_mc_file(mc_path: str, asset_root: str | None = None) -> ChartResult:
 
         osu.write('\n\n[HitObjects]')
 
-        for n in sorted(note, key=lambda entry: _beat(entry['beat'])):
-            if not n.get('type', 0) == 0:
-                continue
-
+        for n in sorted(playable, key=lambda entry: _beat(entry['beat'])):
             time, _ = timestamp(n['beat'])
-            if time >= 0:
+            osu.write(
+                f'\n{_col(n["column"], keys)},192,'
+                f'{int(time)}'
+            )
+
+            if n.get('endbeat') is None:  # Regular Note
+                osu.write(',1,0,0:0:0:')
+            else:  # Long Note
                 osu.write(
-                    f'\n{_col(n["column"], keys)},192,'
-                    f'{int(time)}'
+                    f',128,0,{int(timestamp(n["endbeat"])[0])}:0:0:0:'
                 )
 
-                if n.get('endbeat') is None:  # Regular Note
-                    osu.write(',1,0,0:0:0:')
-                else:  # Long Note
-                    osu.write(
-                        f',128,0,{int(timestamp(n["endbeat"])[0])}:0:0:0:'
-                    )
-
-                if n.get('sound') is None:
-                    osu.write('0:')
-                else:  # Hitsound Note
-                    osu.write('{0}:{1}'.format(n.get('vol', 100), n['sound']))
+            if n.get('sound') is None:
+                osu.write('0:')
+            else:  # Hitsound Note
+                osu.write('{0}:{1}'.format(n.get('vol', 100), n['sound']))
 
     return ChartResult(
         mc_path=mc_path,
@@ -437,8 +444,10 @@ def _convert_archive(
             skipped.append(f'{e}: 不是有效的 .mc 文件')
         except NotKeyModeError as e:
             skipped.append(f'{e}: 不是 Key 模式谱面')
-        except Exception as e:  # noqa: BLE001 - keep going through the rest
-            skipped.append(f'{os.path.basename(mc_path)}: 转换出错 ({e})')
+        except EmptyChartError as e:
+            skipped.append(str(e))
+        except Exception:  # noqa: BLE001 - keep going through the rest
+            skipped.append(f'{os.path.basename(mc_path)}: 转换出错，请检查文件格式')
 
     if not charts:
         raise ValueError("压缩包内没有可转换的 Key 模式 .mc 谱面。")
